@@ -1,0 +1,19 @@
+name: Bug Report
+description: Report an ELF verneed parsing, closure, or trampoline bundling issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: env
+    attributes:
+      label: Host OS, Target Distro & Python version
+      placeholder: "Windows 11 -> Debian 11 target, Python 3.12"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Command & Error Output
+      render: text
+    validations:
+      required: true
