@@ -4,7 +4,7 @@
 
 ### Static ELF `GLIBC` Version Analyzer & Portable `ld-linux` Trampoline Bundler
 
-*Inspect Linux ELF `DT_NEEDED` and `.gnu.version_r` (`GLIBC_2.38`) symbol requirements, resolve transitive `.so` + `ld-linux` loaders from a sysroot, and emit an LF-clean relocatable launcher — fixing "GLIBC_2.38 not found" across Linux distros*
+*Inspect Linux ELF `DT_NEEDED` and `.gnu.version_r` (`GLIBC_*` / `GLIBCXX_*`) symbol requirements, gate binaries against a target distro GLIBC cap (`--max-glibc`), resolve transitive `.so` + `ld-linux` loaders, patch `RPATH` in-place, and emit an LF-clean relocatable bundle or deterministic `.tar.gz`*
 
 [![CI](https://github.com/DeadFromInside-skibidi/elffreeze/actions/workflows/ci.yml/badge.svg)](https://github.com/DeadFromInside-skibidi/elffreeze/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://python.org)
@@ -12,7 +12,7 @@
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Pure%20Stdlib-2ea44f)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[Plain-English Guide](#-plain-english-guide) · [Why ElfFreeze?](#-why-elffreeze) · [Architecture](#-architecture-explained) · [Core Logic](#-core-logic-explained) · [How to Use](#-how-to-use) · [CLI Reference](#-cli-reference) · [CI Recipe](#-github-actions-ci-recipe) · [FAQ](#-troubleshooting--faq)
+[Plain-English Guide](#-plain-english-guide) · [Why ElfFreeze?](#-why-elffreeze) · [Architecture](#-architecture-explained) · [Core Logic](#-core-logic-explained) · [How to Use](#-how-to-use) · [Desktop GUI](#-desktop-gui) · [CLI Reference](#-cli-reference) · [CI Recipe](#-github-actions-ci-recipe)
 
 </div>
 
@@ -26,7 +26,7 @@ You compile a Linux C/C++ app on a shiny modern machine (say Ubuntu 24.04), send
 
 Why? Unlike Windows (where bundling extra `.dll`s alongside an `.exe` usually works), Linux dynamically linked apps bake in an absolute system loader path (`/lib64/ld-linux-x86-64.so.2`) that refuses to mix a newer `libc.so.6` with an older system loader.
 
-**ElfFreeze** solves this deterministically in pure Python: it reads your ELF's dynamic headers (`PT_INTERP`, `DT_NEEDED`, `.gnu.version_r` symbol versions), tells you the exact highest `GLIBC_x.y` version needed across all libraries, collects matching `.so` files and `ld-linux-*.so.2` from a sysroot, and bundles everything cleanly with an LF-normalized relocatable trampoline launcher (`exec "$HERE/lib/ld-linux-..." --library-path "$HERE/lib" "$HERE/bin/app"`).
+**ElfFreeze** solves this deterministically in pure Python: it reads your ELF's dynamic headers (`PT_INTERP`, `DT_NEEDED`, `DT_RPATH`/`DT_RUNPATH`, `.gnu.version_r` symbol versions), reports the exact highest `GLIBC_*` and `GLIBCXX_*` requirements, collects matching-architecture `.so` files and `ld-linux`/`ld-musl` loaders from your sysroot (expanding `$ORIGIN`), optionally patches `DT_RUNPATH`/`DT_RPATH` to `$ORIGIN/../lib` in place, and bundles everything with an LF-normalized relocatable trampoline launcher (plus optional deterministic `.tar.gz` preserving POSIX `0755` executable bits even when built on Windows).
 
 ---
 
@@ -34,9 +34,9 @@ Why? Unlike Windows (where bundling extra `.dll`s alongside an `.exe` usually wo
 
 | Standard Linux Builds | ElfFreeze |
 |---|---|
-| `GLIBC_2.38 not found` crashes only show up on users' older distros | Extracts `.gnu.version_r` (`Elf64_Verneed`) requirements statically pre-release |
-| Copying `libc.so.6` alongside binary breaks against mismatched host `/lib64/ld-linux` | Bundles matching `ld-linux-*.so.2` + `--library-path "$HERE/lib"` trampoline script cleanly |
-| `ldd` & `patchelf` don't run on Windows or cross-compile containers | Pure Python 3.10+ stdlib inspects ELF32/64 & sysroot closures on any OS |
+| `GLIBC_2.38 not found` crashes only show up on users' older distros | Extracts `.gnu.version_r` (`GLIBC_*`, `GLIBCXX_*`) requirements & gates CI via `verify --max-glibc 2.31` |
+| Copying `libc.so.6` alongside binary breaks against mismatched host `/lib64/ld-linux` | Bundles matching-arch `ld-linux`/`ld-musl` + `--library-path "$HERE/lib"` trampoline + POSIX `0755` `.tar.gz` |
+| `ldd` & `patchelf` don't run on Windows or cross-compile containers | Pure Python 3.10+ stdlib inspects ELF32/64, patches `.dynstr` RPATH slots safely, & freezes closures on any OS |
 
 ---
 
@@ -44,27 +44,28 @@ Why? Unlike Windows (where bundling extra `.dll`s alongside an `.exe` usually wo
 
 ```mermaid
 flowchart LR
-    BIN["myapp (ELF32/64)"] -->|inspect| INFO["elffreeze.elfinfo<br/>PT_INTERP, DT_NEEDED,<br/>DT_RPATH, .gnu.version_r"]
-    INFO --> CLOS["elffreeze.bundler<br/>BFS Sysroot Closure +<br/>Virtual linux-vdso Filter"]
-    CLOS -->|deps| RPT["Missing / Resolved / Max GLIBC"]
-    CLOS -->|freeze| BDL["portable_app/<br/>bin/myapp + lib/*.so +<br/>LF Trampoline Script"]
+    BIN["myapp (ELF32/64)"] -->|inspect / verify| INFO["elffreeze.elfinfo<br/>PT_INTERP, DT_NEEDED, RPATH,<br/>.gnu.version_r &amp; Slot Patcher"]
+    INFO --> CLOS["elffreeze.bundler<br/>Arch-Checked BFS + $ORIGIN<br/>&amp; Virtual linux-vdso Filter"]
+    CLOS -->|deps| RPT["Missing / Resolved / GLIBC"]
+    CLOS -->|freeze| BDL["portable_app/<br/>bin/ + lib/*.so + LF Trampoline<br/>(+ optional 0755 .tar.gz)"]
+    BDL -->|verify| INSP["elffreeze.inspector<br/>Self-Contained Closure &amp; --max-glibc Gate"]
 ```
 
 | Module | Responsibility |
 |---|---|
-| `elffreeze/elfinfo.py` | Pure-Python ELF32/64 parser decoding `PT_INTERP`, `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`/`DT_RUNPATH`, and `DT_VERNEED` (`.gnu.version_r`) |
-| `elffreeze/bundler.py` | Transitive dependency resolver across `-L` sysroot dirs + portable directory bundler emitting LF-safe `ld-linux` trampoline launcher |
-| `elffreeze/__main__.py` | CLI entrypoint (`inspect`, `deps`, `freeze`) |
+| `elffreeze/elfinfo.py` | Bounds-checked ELF32/64 parser (`PT_INTERP`, `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`/`DT_RUNPATH`, `DT_VERNEED`) & safe in-place `.dynstr` `RPATH` patcher |
+| `elffreeze/bundler.py` | Architecture-matching BFS resolver (`$ORIGIN` expansion), SHA-256 verified bundler, `ld-linux`/`ld-musl` trampoline & deterministic `0755` `.tar.gz` exporter |
+| `elffreeze/inspector.py` | ELF compatibility verifier (`--max-glibc`) & frozen bundle integrity checker |
+| `elffreeze/gui.py` | Windows-10-style Tkinter desktop GUI (`elffreeze gui` / `elffreeze-gui`) |
+| `elffreeze/__main__.py` | CLI entrypoint (`inspect`, `deps`, `freeze`, `verify`, `gui`) |
 
 ---
 
 ## ⚙️ Core Logic Explained
 
-1. **`.gnu.version_r` Version Extraction (`elffreeze.elfinfo`)**: Walks `PT_DYNAMIC` entries for `DT_STRTAB` (`5`), `DT_VERNEED` (`0x6FFFFFFE`), and `DT_VERNEEDNUM` (`0x6FFFFFFF`), maps virtual addresses across `PT_LOAD` segments to file offsets, and traverses nested `Elf64_Verneed` + `Elf64_Vernaux` records to determine the numeric tuple maximum (`max_glibc`).
-2. **Sysroot BFS & Relocatable Launcher (`elffreeze.bundler`)**: Performs BFS over `DT_NEEDED` plus `os.path.basename(PT_INTERP)` across the binary directory and `-L` sysroot directories while filtering kernel virtual objects (`linux-vdso.so.1`, `linux-gate.so.1`). When `ld-linux*` is collected into `lib/`, writes a POSIX `/bin/sh` trampoline invoking the bundled dynamic loader directly via `--library-path "$HERE/lib"` so the app runs independently of the target host's `glibc`.
-
-> [!NOTE]
-> Running on older Linux kernels still requires target kernel ABI compatibility if the bundled `libc.so.6` calls syscalls newer than the target host kernel, so pair sysroot libraries matching your minimum kernel baseline.
+1. **`.gnu.version_r` Version Extraction & Bounds Safety (`elffreeze.elfinfo`)**: Walks `PT_DYNAMIC` entries for `DT_STRTAB`/`DT_STRSZ`, `DT_VERNEED`, and `DT_VERNEEDNUM`, maps virtual addresses across `PT_LOAD` segments, traverses `Elf_Verneed`/`Elf_Vernaux` chains with cycle & EOF bounds guards, and ignores non-numeric tags like `GLIBC_PRIVATE` when computing `max_glibc` / `max_glibcxx`.
+2. **Arch-Filtered Sysroot BFS & Safe RPATH Patching (`elffreeze.bundler`)**: Expands `$ORIGIN` in `RUNPATH`/`RPATH`, skips mismatched-architecture/endianness `.so` candidates, verifies SHA-256 read-back on every copied library, and (with `--patch-rpath`) overwrites `DT_RUNPATH`/`DT_RPATH` in place only when `.dynstr` slot capacity fits and no symbol tail is shared.
+3. **Windows-Safe Portable Bundles (`elffreeze.bundler`, `elffreeze.inspector`)**: Writes an LF-clean POSIX `/bin/sh` trampoline invoking the bundled dynamic loader directly, optionally packs a deterministic `.tar.gz` (`mtime=0`, `0755` permissions on binaries, libraries, and trampoline), and verifies bundle self-containment + `--max-glibc` limits via `elffreeze verify`.
 
 ---
 
@@ -73,15 +74,30 @@ flowchart LR
 ```powershell
 pip install git+https://github.com/DeadFromInside-skibidi/elffreeze
 
-# 1. Inspect required libraries & highest GLIBC version tag
-elffreeze inspect .\dist\myapp
+# 1. Inspect required libraries & highest GLIBC / GLIBCXX version tags
+elffreeze inspect .\dist\myapp --json
 
-# 2. Check transitive closure against a sysroot directory
+# 2. Gate binary against a target distro GLIBC baseline (e.g. Ubuntu 20.04 = 2.31)
+elffreeze verify .\dist\myapp --max-glibc 2.31
+
+# 3. Check transitive closure against a sysroot directory
 elffreeze deps .\dist\myapp -L .\sysroot\lib
 
-# 3. Bundle binary, .so closure & relocatable launcher cleanly
-elffreeze freeze .\dist\myapp -o .\portable_myapp -L .\sysroot\lib
+# 4. Bundle binary, .so closure, patched RPATH & deterministic 0755 .tar.gz
+elffreeze freeze .\dist\myapp -o .\portable_myapp -L .\sysroot\lib --patch-rpath --tar .\portable_myapp.tar.gz
+
+# 5. Verify the frozen bundle is self-contained
+elffreeze verify .\portable_myapp --max-glibc 2.31
 ```
+
+---
+
+## 🖥️ Desktop GUI
+
+Launch the pure-stdlib Tkinter desktop tool with `elffreeze gui` or `elffreeze-gui`:
+
+- **Inspect & GLIBC Gate**: Inspect any ELF32/64 binary (`PT_INTERP`, `DT_NEEDED`, `RPATH`/`RUNPATH`, `.gnu.version_r`) or verify an ELF / frozen bundle against a `--max-glibc` target cap.
+- **Deps & Portable Freeze**: Add `-L` sysroot directories, resolve transitive closures, patch `$ORIGIN/../lib` RPATHs when slots fit, and freeze into a portable folder or `.tar.gz` archive.
 
 ---
 
@@ -89,9 +105,11 @@ elffreeze freeze .\dist\myapp -o .\portable_myapp -L .\sysroot\lib
 
 | Command | Options | Purpose |
 |---|---|---|
-| `elffreeze inspect <binary>` | — | Show ELF class, `PT_INTERP`, `DT_NEEDED`, and `verneed` (`max_glibc`) |
-| `elffreeze deps <binary>` | `-L <lib-dir>` | Resolve full `.so` dependency closure in `-L` dirs (exits `1` if missing) |
-| `elffreeze freeze <binary>` | `-o <out-dir>` *(req)*, `-L <lib-dir>`, `--allow-missing` | Assemble `bin/`, `lib/`, and LF-safe trampoline launcher script |
+| `elffreeze inspect <binary>` | `--json` | Show ELF class/arch, `PT_INTERP`, `DT_NEEDED`, `RPATH`/`RUNPATH`, `max_glibc`, `max_glibcxx` |
+| `elffreeze deps <binary>` | `-L <lib-dir>`, `--json` | Resolve arch-matched `.so` dependency closure in `-L` dirs (exits `1` if missing) |
+| `elffreeze freeze <binary>` | `-o <dir>` *(req)*, `-L <dir>`, `--allow-missing`, `--patch-rpath`, `--tar <out.tar.gz>`, `--json` | Assemble `bin/`, `lib/`, LF trampoline & optional `0755` `.tar.gz` |
+| `elffreeze verify <target>` | `--max-glibc <ver>`, `-L <dir>`, `--json` | Verify ELF GLIBC cap or frozen bundle completeness & trampoline hygiene |
+| `elffreeze gui` | — | Launch the Windows-10-style Tkinter desktop GUI |
 
 ---
 
@@ -101,8 +119,9 @@ elffreeze freeze .\dist\myapp -o .\portable_myapp -L .\sysroot\lib
 - name: Check GLIBC requirement & pack relocatable ELF bundle
   run: |
     pip install git+https://github.com/DeadFromInside-skibidi/elffreeze
-    elffreeze inspect build/myapp
-    elffreeze freeze build/myapp -o dist/myapp-portable -L sysroot/x86_64-linux-gnu/lib
+    elffreeze verify build/myapp --max-glibc 2.31 --json
+    elffreeze freeze build/myapp -o dist/myapp-portable -L sysroot/x86_64-linux-gnu/lib --tar dist/myapp-portable.tar.gz
+    elffreeze verify dist/myapp-portable --json
 ```
 
 ---

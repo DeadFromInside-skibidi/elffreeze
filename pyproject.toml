@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "elffreeze"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic Linux ELF GLIBC verneed analyzer, RPATH/$ORIGIN patcher, and relocatable ld-linux portable bundler"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,6 +28,7 @@ dependencies = []
 
 [project.scripts]
 elffreeze = "elffreeze.__main__:main"
+elffreeze-gui = "elffreeze.gui:launch_gui"
 
 [tool.setuptools.packages.find]
 include = ["elffreeze*"]
