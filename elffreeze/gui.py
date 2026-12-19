@@ -9,7 +9,7 @@ import queue
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from typing import Any, Callable, List, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from . import __version__
 from .bundler import freeze_portable_bundle, resolve_elf_closure
@@ -42,9 +42,35 @@ class ElfFreezeApp:
 
         self._queue: queue.Queue[Tuple[str, bool, Any]] = queue.Queue()
         self._busy = False
+        self._after_id: Optional[str] = None
         self.status_var = tk.StringVar(value="Ready.")
         self._build_ui()
-        self.root.after(60, self._poll_queue)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._after_id = self.root.after(60, self._poll_queue)
+
+    def _on_close(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.root.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+        self.root.destroy()
+
+    @staticmethod
+    def _make_log(parent: tk.Widget, height: int) -> tk.Text:
+        frame = ttk.Frame(parent)
+        frame.pack(fill=tk.BOTH, expand=True)
+        box = tk.Text(frame, height=height, font=("Consolas", 9), wrap=tk.NONE)
+        ysb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=box.yview)
+        xsb = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=box.xview)
+        box.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        box.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        return box
 
     def _build_ui(self) -> None:
         nb = ttk.Notebook(self.root)
@@ -77,8 +103,7 @@ class ElfFreezeApp:
         ttk.Button(opts, text="Inspect ELF", command=self._run_inspect).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(opts, text="Verify Compatibility", command=self._run_verify).pack(side=tk.LEFT)
 
-        self.insp_log = scrolledtext.ScrolledText(tab, height=20, font=("Consolas", 9), wrap=tk.NONE)
-        self.insp_log.pack(fill=tk.BOTH, expand=True)
+        self.insp_log = self._make_log(tab, 20)
 
     def _build_tab_freeze(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb, padding=10)
@@ -120,46 +145,45 @@ class ElfFreezeApp:
         ttk.Button(opts, text="Resolve Closure", command=self._run_deps).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(opts, text="Freeze Bundle", command=self._run_freeze).pack(side=tk.LEFT)
 
-        self.freeze_log = scrolledtext.ScrolledText(tab, height=16, font=("Consolas", 9), wrap=tk.NONE)
-        self.freeze_log.pack(fill=tk.BOTH, expand=True)
+        self.freeze_log = self._make_log(tab, 16)
 
     # ------------------------------------------------------------------
     # Dialogs & Thread Plumbing
     # ------------------------------------------------------------------
     def _pick_insp_file(self) -> None:
-        p = filedialog.askopenfilename(title="Select ELF binary")
+        p = filedialog.askopenfilename(parent=self.root, title="Select ELF binary")
         if p:
             self.insp_path_var.set(p)
 
     def _pick_insp_dir(self) -> None:
-        d = filedialog.askdirectory(title="Select frozen bundle directory")
+        d = filedialog.askdirectory(parent=self.root, title="Select frozen bundle directory")
         if d:
             self.insp_path_var.set(d)
 
     def _pick_bin(self) -> None:
-        p = filedialog.askopenfilename(title="Select ELF binary")
+        p = filedialog.askopenfilename(parent=self.root, title="Select ELF binary")
         if p:
             self.bin_var.set(p)
 
     def _add_lib_dir(self) -> None:
-        d = filedialog.askdirectory(title="Select sysroot library folder")
+        d = filedialog.askdirectory(parent=self.root, title="Select sysroot library folder")
         if d:
             cur = self.lib_dirs_var.get().strip()
             self.lib_dirs_var.set(f"{cur};{d}" if cur else d)
 
     def _pick_out_dir(self) -> None:
-        d = filedialog.askdirectory(title="Select output bundle directory")
+        d = filedialog.askdirectory(parent=self.root, title="Select output bundle directory")
         if d:
             self.out_dir_var.set(d)
 
     def _pick_tar(self) -> None:
-        p = filedialog.asksaveasfilename(title="Save portable .tar.gz", defaultextension=".tar.gz", filetypes=[("Gzipped Tar", "*.tar.gz")])
+        p = filedialog.asksaveasfilename(parent=self.root, title="Save portable .tar.gz", defaultextension=".tar.gz", filetypes=[("Gzipped Tar", "*.tar.gz")])
         if p:
             self.tar_var.set(p)
 
     def _start_worker(self, tag: str, fn: Callable[[], str]) -> None:
         if self._busy:
-            messagebox.showinfo("Busy", "An operation is already running.")
+            messagebox.showinfo("Busy", "An operation is already running.", parent=self.root)
             return
         self._busy = True
         self.status_var.set("Working…")
@@ -184,7 +208,7 @@ class ElfFreezeApp:
                 self.status_var.set("Done." if ok else f"Error: {payload}")
         except queue.Empty:
             pass
-        self.root.after(60, self._poll_queue)
+        self._after_id = self.root.after(60, self._poll_queue)
 
     def _run_inspect(self) -> None:
         p = self.insp_path_var.get().strip()
